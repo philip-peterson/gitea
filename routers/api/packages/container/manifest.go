@@ -74,19 +74,18 @@ func processManifest(ctx context.Context, mci *manifestCreationInfo, buf *packag
 }
 
 type processManifestTxRet struct {
-	pv      *packages_model.PackageVersion
-	pb      *packages_model.PackageBlob
-	created bool
-	digest  string
+	pv     *packages_model.PackageVersion
+	digest string
 }
 
-func handleCreateManifestResult(ctx context.Context, err error, mci *manifestCreationInfo, contentStore *packages_module.ContentStore, txRet *processManifestTxRet) (string, error) {
+func withStoredManifest(ctx context.Context, buf *packages_module.HashedBuffer, fn func(ctx context.Context) error) error {
+	return packages_service.WithStoredBlob(ctx, packages_service.NewPackageBlob(buf), buf, func(ctx context.Context) error {
+		return db.WithTx(ctx, fn)
+	})
+}
+
+func handleCreateManifestResult(ctx context.Context, err error, mci *manifestCreationInfo, txRet *processManifestTxRet) (string, error) {
 	if err != nil {
-		if txRet.created && txRet.pb != nil {
-			if err := contentStore.Delete(packages_module.BlobHash256Key(txRet.pb.HashSHA256)); err != nil {
-				log.Error("Error deleting package blob from content store: %v", err)
-			}
-		}
 		return "", err
 	}
 	pd, err := packages_model.GetPackageDescriptor(ctx, txRet.pv)
@@ -107,9 +106,8 @@ func processOciImageManifest(ctx context.Context, mci *manifestCreationInfo, buf
 		return "", err
 	}
 
-	contentStore := packages_module.NewContentStore()
 	var txRet processManifestTxRet
-	err = db.WithTx(ctx, func(ctx context.Context) (err error) {
+	err = withStoredManifest(ctx, buf, func(ctx context.Context) (err error) {
 		blobReferences := make([]*blobReference, 0, 1+len(manifest.Layers))
 		blobReferences = append(blobReferences, &blobReference{
 			Digest:       manifest.Config.Digest,
@@ -152,11 +150,11 @@ func processOciImageManifest(ctx context.Context, mci *manifestCreationInfo, buf
 			}
 		}
 		txRet.pv = pv
-		txRet.pb, txRet.created, txRet.digest, err = createManifestBlob(ctx, contentStore, mci, pv, buf)
+		txRet.digest, err = createManifestBlob(ctx, mci, pv, buf)
 		return err
 	})
 
-	return handleCreateManifestResult(ctx, err, mci, contentStore, &txRet)
+	return handleCreateManifestResult(ctx, err, mci, &txRet)
 }
 
 func processOciImageIndex(ctx context.Context, mci *manifestCreationInfo, buf *packages_module.HashedBuffer) (manifestDigest string, errRet error) {
@@ -168,9 +166,8 @@ func processOciImageIndex(ctx context.Context, mci *manifestCreationInfo, buf *p
 		return "", err
 	}
 
-	contentStore := packages_module.NewContentStore()
 	var txRet processManifestTxRet
-	err := db.WithTx(ctx, func(ctx context.Context) (err error) {
+	err := withStoredManifest(ctx, buf, func(ctx context.Context) (err error) {
 		metadata := &container_module.Metadata{
 			Type:      container_module.TypeOCI,
 			Manifests: make([]*container_module.Manifest, 0, len(index.Manifests)),
@@ -222,11 +219,11 @@ func processOciImageIndex(ctx context.Context, mci *manifestCreationInfo, buf *p
 		}
 
 		txRet.pv = pv
-		txRet.pb, txRet.created, txRet.digest, err = createManifestBlob(ctx, contentStore, mci, pv, buf)
+		txRet.digest, err = createManifestBlob(ctx, mci, pv, buf)
 		return err
 	})
 
-	return handleCreateManifestResult(ctx, err, mci, contentStore, &txRet)
+	return handleCreateManifestResult(ctx, err, mci, &txRet)
 }
 
 func createPackageAndVersion(ctx context.Context, mci *manifestCreationInfo, metadata *container_module.Metadata) (*packages_model.PackageVersion, error) {
@@ -377,10 +374,10 @@ func createFileFromBlobReference(ctx context.Context, pv, uploadVersion *package
 	return pf, nil
 }
 
-func createManifestBlob(ctx context.Context, contentStore *packages_module.ContentStore, mci *manifestCreationInfo, pv *packages_model.PackageVersion, buf *packages_module.HashedBuffer) (_ *packages_model.PackageBlob, created bool, manifestDigest string, _ error) {
-	pb, exists, err := packages_service.GetOrSavePackageBlob(ctx, contentStore, packages_service.NewPackageBlob(buf), buf)
+func createManifestBlob(ctx context.Context, mci *manifestCreationInfo, pv *packages_model.PackageVersion, buf *packages_module.HashedBuffer) (manifestDigest string, _ error) {
+	pb, _, err := packages_model.GetOrInsertBlob(ctx, packages_service.NewPackageBlob(buf))
 	if err != nil {
-		return nil, false, "", err
+		return "", err
 	}
 
 	manifestDigest = digestFromHashSummer(buf)
@@ -393,7 +390,7 @@ func createManifestBlob(ctx context.Context, contentStore *packages_module.Conte
 		IsLead:       true,
 	})
 	if err != nil {
-		return nil, false, "", err
+		return "", err
 	}
 
 	oldManifestFiles, _, err := packages_model.SearchFiles(ctx, &packages_model.PackageFileSearchOptions{
@@ -403,15 +400,15 @@ func createManifestBlob(ctx context.Context, contentStore *packages_module.Conte
 		Query:       container_module.ManifestFilename,
 	})
 	if err != nil {
-		return nil, false, "", err
+		return "", err
 	}
 	for _, oldManifestFile := range oldManifestFiles {
 		if oldManifestFile.ID != pf.ID && oldManifestFile.IsLead {
 			err = packages_model.UpdateFile(ctx, &packages_model.PackageFile{ID: oldManifestFile.ID, IsLead: false}, []string{"is_lead"})
 			if err != nil {
-				return nil, false, "", err
+				return "", err
 			}
 		}
 	}
-	return pb, !exists, manifestDigest, err
+	return manifestDigest, err
 }

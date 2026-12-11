@@ -5,11 +5,13 @@ package packages
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"net/http"
 	"testing"
+	"time"
 
 	"gitea.dev/models/db"
 	"gitea.dev/models/organization"
@@ -19,6 +21,7 @@ import (
 	"gitea.dev/models/unittest"
 	user_model "gitea.dev/models/user"
 	packages_module "gitea.dev/modules/packages"
+	"gitea.dev/modules/storage"
 	"gitea.dev/modules/test"
 
 	"github.com/stretchr/testify/assert"
@@ -114,4 +117,66 @@ func TestUnlinkFromRepositoryRequiresTargetRepoAdmin(t *testing.T) {
 	require.NoError(t, db.Insert(t.Context(), &organization.TeamRepo{OrgID: repo.OwnerID, TeamID: 12, RepoID: repo.ID}))
 	require.NoError(t, UnlinkFromRepository(t.Context(), pkg, doer))
 	assert.Zero(t, unittest.AssertExistsAndLoadBean(t, &packages_model.Package{ID: pkg.ID}).RepoID)
+}
+
+type probingStorage struct {
+	storage.ObjectStorage
+	probe func()
+}
+
+func (s *probingStorage) Save(path string, r io.Reader, size int64) (int64, error) {
+	s.probe()
+	return s.ObjectStorage.Save(path, r, size)
+}
+
+func uploadTestPackage(ctx context.Context, user *user_model.User, data []byte) error {
+	buf, err := packages_module.CreateHashedBufferFromReader(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer buf.Close()
+	_, _, err = CreatePackageAndAddFile(ctx,
+		&PackageCreationInfo{PackageInfo: PackageInfo{Owner: user, PackageType: packages_model.TypeGeneric, Name: "pkg", Version: "1.0.0"}, Creator: user},
+		&PackageFileCreationInfo{PackageFileInfo: PackageFileInfo{Filename: "pkg.bin"}, Creator: user, Data: buf, IsLead: true})
+	return err
+}
+
+func TestUploadStoresContentOutsideTransaction(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+	user := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+
+	// another write while the content is being stored must not wait for the upload's transaction
+	defer test.MockVariableValue(&storage.Packages, storage.ObjectStorage(&probingStorage{storage.Packages, func() {
+		done := make(chan error, 1)
+		go func() {
+			done <- db.Insert(context.Background(), &packages_model.PackageProperty{RefType: packages_model.PropertyTypeFile, RefID: 1_000_000, Name: "probe"})
+		}()
+		select {
+		case err := <-done:
+			assert.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			assert.Fail(t, "another write was blocked while package content was being stored")
+		}
+	}}))()
+
+	require.NoError(t, uploadTestPackage(t.Context(), user, []byte("content")))
+}
+
+func TestFailedUploadRemovesStoredContent(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+	user := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+	storedSize := func(data []byte) int64 {
+		sum := sha256.Sum256(data)
+		sz, err := packages_module.NewContentStore().OptionalSize(packages_module.BlobHash256Key(hex.EncodeToString(sum[:])))
+		require.NoError(t, err)
+		return sz.ValueOrDefault(-1)
+	}
+
+	first, second := []byte("first"), []byte("second")
+	require.NoError(t, uploadTestPackage(t.Context(), user, first))
+	// the same version again fails after storing its content: the new content is removed, content a blob refers to stays
+	require.ErrorIs(t, uploadTestPackage(t.Context(), user, second), packages_model.ErrDuplicatePackageVersion)
+	require.ErrorIs(t, uploadTestPackage(t.Context(), user, first), packages_model.ErrDuplicatePackageVersion)
+	assert.EqualValues(t, -1, storedSize(second))
+	assert.EqualValues(t, len(first), storedSize(first))
 }
