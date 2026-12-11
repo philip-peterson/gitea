@@ -93,34 +93,23 @@ func CreatePackageOrAddFileToExisting(ctx context.Context, pvci *PackageCreation
 }
 
 func createPackageAndAddFile(ctx context.Context, pvci *PackageCreationInfo, pfci *PackageFileCreationInfo, allowDuplicate bool) (*packages_model.PackageVersion, *packages_model.PackageFile, error) {
-	dbCtx, committer, err := db.TxContext(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer committer.Close()
-
-	pv, created, err := createPackageAndVersion(dbCtx, pvci, allowDuplicate)
-	if err != nil {
+	if err := CheckSizeQuotaExceeded(ctx, pfci.Creator, pvci.Owner, pvci.PackageType, pfci.Data.Size()); err != nil {
 		return nil, nil, err
 	}
 
-	pf, pb, blobCreated, err := addFileToPackageVersion(dbCtx, pv, &pvci.PackageInfo, pfci)
-	removeBlob := false
-	defer func() {
-		if blobCreated && removeBlob {
-			contentStore := packages_module.NewContentStore()
-			if err := contentStore.Delete(packages_module.BlobHash256Key(pb.HashSHA256)); err != nil {
-				log.Error("Error deleting package blob from content store: %v", err)
+	var pv *packages_model.PackageVersion
+	var pf *packages_model.PackageFile
+	var created bool
+	err := WithStoredBlob(ctx, NewPackageBlob(pfci.Data), pfci.Data, func(ctx context.Context) error {
+		return db.WithTx(ctx, func(ctx context.Context) (err error) {
+			if pv, created, err = createPackageAndVersion(ctx, pvci, allowDuplicate); err != nil {
+				return err
 			}
-		}
-	}()
+			pf, err = addFileToPackageVersion(ctx, pv, &pvci.PackageInfo, pfci)
+			return err
+		})
+	})
 	if err != nil {
-		removeBlob = true
-		return nil, nil, err
-	}
-
-	if err := committer.Commit(); err != nil {
-		removeBlob = true
 		return nil, nil, err
 	}
 
@@ -205,10 +194,13 @@ func createPackageAndVersion(ctx context.Context, pvci *PackageCreationInfo, all
 
 // AddFileToExistingPackage adds a file to an existing package. If the package does not exist, ErrPackageNotExist is returned
 func AddFileToExistingPackage(ctx context.Context, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
-	return addFileToPackageWrapper(ctx, func(ctx context.Context) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error) {
+	if err := CheckSizeQuotaExceeded(ctx, pfci.Creator, pvi.Owner, pvi.PackageType, pfci.Data.Size()); err != nil {
+		return nil, err
+	}
+	return addFileToPackageWrapper(ctx, pfci, func(ctx context.Context) (*packages_model.PackageFile, error) {
 		pv, err := packages_model.GetVersionByNameAndVersion(ctx, pvi.Owner.ID, pvi.PackageType, pvi.Name, pvi.Version)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, err
 		}
 
 		return addFileToPackageVersion(ctx, pv, pvi, pfci)
@@ -218,39 +210,20 @@ func AddFileToExistingPackage(ctx context.Context, pvi *PackageInfo, pfci *Packa
 // AddFileToPackageVersionInternal adds a file to the package
 // This method skips quota checks and should only be used for system-managed packages.
 func AddFileToPackageVersionInternal(ctx context.Context, pv *packages_model.PackageVersion, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
-	return addFileToPackageWrapper(ctx, func(ctx context.Context) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error) {
+	return addFileToPackageWrapper(ctx, pfci, func(ctx context.Context) (*packages_model.PackageFile, error) {
 		return addFileToPackageVersionUnchecked(ctx, pv, pfci)
 	})
 }
 
-func addFileToPackageWrapper(ctx context.Context, fn func(ctx context.Context) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error)) (*packages_model.PackageFile, error) {
-	ctx, committer, err := db.TxContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer committer.Close()
-
-	pf, pb, blobCreated, err := fn(ctx)
-	removeBlob := false
-	defer func() {
-		if removeBlob {
-			contentStore := packages_module.NewContentStore()
-			if err := contentStore.Delete(packages_module.BlobHash256Key(pb.HashSHA256)); err != nil {
-				log.Error("Error deleting package blob from content store: %v", err)
-			}
-		}
-	}()
-	if err != nil {
-		removeBlob = blobCreated
-		return nil, err
-	}
-
-	if err := committer.Commit(); err != nil {
-		removeBlob = blobCreated
-		return nil, err
-	}
-
-	return pf, nil
+// addFileToPackageWrapper stores the file's content, then runs fn in a transaction
+func addFileToPackageWrapper(ctx context.Context, pfci *PackageFileCreationInfo, fn func(ctx context.Context) (*packages_model.PackageFile, error)) (pf *packages_model.PackageFile, _ error) {
+	err := WithStoredBlob(ctx, NewPackageBlob(pfci.Data), pfci.Data, func(ctx context.Context) error {
+		return db.WithTx(ctx, func(ctx context.Context) (err error) {
+			pf, err = fn(ctx)
+			return err
+		})
+	})
+	return pf, err
 }
 
 // NewPackageBlob creates a package blob instance
@@ -266,74 +239,102 @@ func NewPackageBlob(hsr packages_module.HashedSizeReader) *packages_model.Packag
 	}
 }
 
-func GetOrSavePackageBlob(ctx context.Context, contentStore *packages_module.ContentStore, blob *packages_model.PackageBlob, data packages_module.HashedSizeReader) (_ *packages_model.PackageBlob, _ bool, retErr error) {
+// WithStoredBlob stores data in the content store under its SHA-256, unless an object
+// of the same size is there already, and then runs fn, which must reference the blob in
+// the database (GetOrInsertBlob) inside its own transaction. If fn fails, an object this
+// call stored is removed again, unless a blob in the database refers to it.
+//
+// The content is stored before any transaction starts, so callers must not call this
+// inside one: storing a large file can take minutes on slow storage (an S3 server far
+// away, or on spinning disks), and a transaction held open meanwhile blocks other writers.
+// On SQLite that is every writer, so every write on the instance fails or waits
+// ("database is locked") until the upload completes.
+//
+// A global lock per blob hash keeps a concurrent upload of the same content from removing
+// the object while fn references it.
+func WithStoredBlob(ctx context.Context, blob *packages_model.PackageBlob, data packages_module.HashedSizeReader, fn func(ctx context.Context) error) error {
 	if blob.Size != data.Size() {
-		return nil, false, fmt.Errorf("size mismatch: blob size %d, data size %d", blob.Size, data.Size())
+		return fmt.Errorf("size mismatch: blob size %d, data size %d", blob.Size, data.Size())
 	}
-	pb, existsInDatabase, err := packages_model.GetOrInsertBlob(ctx, blob)
-	if err != nil {
-		return nil, false, fmt.Errorf("unable to get or insert blob: %w", err)
-	}
+	return globallock.LockAndDo(ctx, "package-blob:"+blob.HashSHA256, func(ctx context.Context) error {
+		contentStore := packages_module.NewContentStore()
+		storeKey := packages_module.BlobHash256Key(blob.HashSHA256)
 
-	defer func() {
-		if retErr != nil && !existsInDatabase {
-			if errDelete := packages_model.DeleteBlobByID(ctx, pb.ID); errDelete != nil {
-				log.Error("unable to delete blob from database after failed save in content store: %v", errDelete)
-			}
-		}
-	}()
-
-	var objSize optional.Option[int64]
-	storeKey := packages_module.BlobHash256Key(pb.HashSHA256)
-	if existsInDatabase {
-		// check if the blob file actually is valid in the content store
-		objSize, err = contentStore.OptionalSize(storeKey)
+		// An object can exist without a blob in the database (an earlier upload stored it
+		// and then failed), or a blob without its object (lost from storage): store it
+		// whenever the object of the expected size isn't there.
+		objSize, err := contentStore.OptionalSize(storeKey)
 		if err != nil {
-			return nil, false, fmt.Errorf("unable to check object size in content store: %w", err)
+			return fmt.Errorf("unable to check object size in content store: %w", err)
 		}
-	}
-	if objSize.ValueOrDefault(-1) != blob.Size {
-		if err := contentStore.Save(storeKey, data, data.Size()); err != nil {
-			return nil, false, fmt.Errorf("unable to save object in content store: %w", err)
+		stored := false
+		if objSize.ValueOrDefault(-1) != blob.Size {
+			if err := contentStore.Save(storeKey, data, data.Size()); err != nil {
+				return fmt.Errorf("unable to save object in content store: %w", err)
+			}
+			stored = true
 		}
-	}
-	// existsInDatabase controls the "roll back", if other errors happen later,
-	// the "non-existing (newly created)" blob will be deleted from the content store, but not if it already existed in the database.
-	return pb, existsInDatabase, nil
+
+		if err := fn(ctx); err != nil {
+			if stored {
+				removeUnreferencedBlobContent(ctx, contentStore, blob.HashSHA256)
+			}
+			return err
+		}
+		return nil
+	})
 }
 
-func addFileToPackageVersion(ctx context.Context, pv *packages_model.PackageVersion, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, *packages_model.PackageBlob, bool, error) {
+// removeUnreferencedBlobContent removes an object from the content store unless a blob in
+// the database refers to it
+func removeUnreferencedBlobContent(ctx context.Context, contentStore *packages_module.ContentStore, hashSHA256 string) {
+	referenced, err := packages_model.ExistPackageBlobWithSHA(ctx, hashSHA256)
+	if err != nil {
+		log.Error("Error checking for package blob %s: %v", hashSHA256, err)
+		return
+	}
+	if referenced {
+		return
+	}
+	if err := contentStore.Delete(packages_module.BlobHash256Key(hashSHA256)); err != nil {
+		log.Error("Error deleting package blob from content store: %v", err)
+	}
+}
+
+func addFileToPackageVersion(ctx context.Context, pv *packages_model.PackageVersion, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
 	if err := CheckSizeQuotaExceeded(ctx, pfci.Creator, pvi.Owner, pvi.PackageType, pfci.Data.Size()); err != nil {
-		return nil, nil, false, err
+		return nil, err
 	}
 
 	return addFileToPackageVersionUnchecked(ctx, pv, pfci)
 }
 
-func addFileToPackageVersionUnchecked(ctx context.Context, pv *packages_model.PackageVersion, pfci *PackageFileCreationInfo) (_ *packages_model.PackageFile, _ *packages_model.PackageBlob, created bool, _ error) {
+// addFileToPackageVersionUnchecked adds the file to the version in the database; its
+// content must be in the content store already (WithStoredBlob)
+func addFileToPackageVersionUnchecked(ctx context.Context, pv *packages_model.PackageVersion, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
 	log.Trace("Adding package file: %v, %s", pv.ID, pfci.Filename)
 
-	pb, exists, err := GetOrSavePackageBlob(ctx, packages_module.NewContentStore(), NewPackageBlob(pfci.Data), pfci.Data)
+	pb, _, err := packages_model.GetOrInsertBlob(ctx, NewPackageBlob(pfci.Data))
 	if err != nil {
-		return nil, nil, false, err
+		return nil, fmt.Errorf("unable to get or insert blob: %w", err)
 	}
 
 	if pfci.OverwriteExisting {
 		pf, err := packages_model.GetFileForVersionByName(ctx, pv.ID, pfci.Filename, pfci.CompositeKey)
 		if err != nil && err != packages_model.ErrPackageFileNotExist {
-			return nil, pb, !exists, err
+			return nil, err
 		}
 		if pf != nil {
 			// Short circuit if blob is the same
 			if pf.BlobID == pb.ID {
-				return pf, pb, !exists, nil
+				return pf, nil
 			}
 
 			if err := packages_model.DeleteAllProperties(ctx, packages_model.PropertyTypeFile, pf.ID); err != nil {
-				return nil, pb, !exists, err
+				return nil, err
 			}
 			if err := packages_model.DeleteFileByID(ctx, pf.ID); err != nil {
-				return nil, pb, !exists, err
+				return nil, err
 			}
 		}
 	}
@@ -350,17 +351,17 @@ func addFileToPackageVersionUnchecked(ctx context.Context, pv *packages_model.Pa
 		if err != packages_model.ErrDuplicatePackageFile {
 			log.Error("Error inserting package file: %v", err)
 		}
-		return nil, pb, !exists, err
+		return nil, err
 	}
 
 	for name, value := range pfci.Properties {
 		if _, err := packages_model.InsertProperty(ctx, packages_model.PropertyTypeFile, pf.ID, name, value); err != nil {
 			log.Error("Error setting package file property: %v", err)
-			return pf, pb, !exists, err
+			return pf, err
 		}
 	}
 
-	return pf, pb, !exists, nil
+	return pf, nil
 }
 
 // CheckCountQuotaExceeded checks if the owner has more than the allowed packages

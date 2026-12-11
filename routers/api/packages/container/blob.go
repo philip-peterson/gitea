@@ -24,48 +24,34 @@ import (
 
 // saveAsPackageBlob creates a package blob from an upload
 // The uploaded blob gets stored in a special upload version to link them to the package/image
-// There will be concurrent uploading for the same blob, so it needs a global lock per blob hash
+// The content is stored before the database transaction (WithStoredBlob, which also locks
+// per blob hash against concurrent uploads of the same blob), so a slow content store
+// doesn't hold the transaction open
 func saveAsPackageBlob(ctx context.Context, hsr packages_module.HashedSizeReader, pci *packages_service.PackageCreationInfo) (*packages_model.PackageBlob, error) { //nolint:unparam //returned PackageBlob is never used
-	pb := packages_service.NewPackageBlob(hsr)
-	err := globallock.LockAndDo(ctx, "container-blob:"+pb.HashSHA256, func(ctx context.Context) error {
-		var err error
-		pb, err = saveAsPackageBlobInternal(ctx, hsr, pci, pb)
-		return err
-	})
-	return pb, err
-}
-
-func saveAsPackageBlobInternal(ctx context.Context, hsr packages_module.HashedSizeReader, pci *packages_service.PackageCreationInfo, pb *packages_model.PackageBlob) (*packages_model.PackageBlob, error) {
-	blobCreated := false
-
-	contentStore := packages_module.NewContentStore()
+	if err := packages_service.CheckSizeQuotaExceeded(ctx, pci.Creator, pci.Owner, packages_model.TypeContainer, hsr.Size()); err != nil {
+		return nil, err
+	}
 
 	uploadVersion, err := getOrCreateUploadVersion(ctx, &pci.PackageInfo)
 	if err != nil {
 		return nil, err
 	}
 
-	err = db.WithTx(ctx, func(ctx context.Context) error {
-		if err := packages_service.CheckSizeQuotaExceeded(ctx, pci.Creator, pci.Owner, packages_model.TypeContainer, hsr.Size()); err != nil {
-			return err
-		}
-		var exists bool
-		pb, exists, err = packages_service.GetOrSavePackageBlob(ctx, contentStore, pb, hsr)
-		if err != nil {
-			return err
-		}
-		blobCreated = !exists
-		return createFileForBlob(ctx, uploadVersion, pb)
+	pb := packages_service.NewPackageBlob(hsr)
+	err = packages_service.WithStoredBlob(ctx, pb, hsr, func(ctx context.Context) error {
+		return db.WithTx(ctx, func(ctx context.Context) (err error) {
+			if err := packages_service.CheckSizeQuotaExceeded(ctx, pci.Creator, pci.Owner, packages_model.TypeContainer, hsr.Size()); err != nil {
+				return err
+			}
+			if pb, _, err = packages_model.GetOrInsertBlob(ctx, pb); err != nil {
+				return err
+			}
+			return createFileForBlob(ctx, uploadVersion, pb)
+		})
 	})
 	if err != nil {
-		if blobCreated {
-			if err := contentStore.Delete(packages_module.BlobHash256Key(pb.HashSHA256)); err != nil {
-				log.Error("Error deleting package blob from content store: %v", err)
-			}
-		}
 		return nil, err
 	}
-
 	return pb, nil
 }
 
