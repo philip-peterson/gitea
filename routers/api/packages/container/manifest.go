@@ -78,8 +78,6 @@ type processManifestTxRet struct {
 	digest string
 }
 
-// withStoredManifest stores the manifest in the content store, then runs fn in a
-// transaction (packages_service.WithStoredBlob: not while the transaction is open)
 func withStoredManifest(ctx context.Context, buf *packages_module.HashedBuffer, fn func(ctx context.Context) error) error {
 	return packages_service.WithStoredBlob(ctx, packages_service.NewPackageBlob(buf), buf, func(ctx context.Context) error {
 		return db.WithTx(ctx, fn)
@@ -376,8 +374,6 @@ func createFileFromBlobReference(ctx context.Context, pv, uploadVersion *package
 	return pf, nil
 }
 
-// createManifestBlob references the manifest, already in the content store
-// (withStoredManifest), from the version
 func createManifestBlob(ctx context.Context, mci *manifestCreationInfo, pv *packages_model.PackageVersion, buf *packages_module.HashedBuffer) (manifestDigest string, _ error) {
 	pb, _, err := packages_model.GetOrInsertBlob(ctx, packages_service.NewPackageBlob(buf))
 	if err != nil {

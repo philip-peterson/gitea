@@ -93,10 +93,6 @@ func CreatePackageOrAddFileToExisting(ctx context.Context, pvci *PackageCreation
 }
 
 func createPackageAndAddFile(ctx context.Context, pvci *PackageCreationInfo, pfci *PackageFileCreationInfo, allowDuplicate bool) (*packages_model.PackageVersion, *packages_model.PackageFile, error) {
-	if err := CheckSizeQuotaExceeded(ctx, pfci.Creator, pvci.Owner, pvci.PackageType, pfci.Data.Size()); err != nil {
-		return nil, nil, err
-	}
-
 	var pv *packages_model.PackageVersion
 	var pf *packages_model.PackageFile
 	var created bool
@@ -194,9 +190,6 @@ func createPackageAndVersion(ctx context.Context, pvci *PackageCreationInfo, all
 
 // AddFileToExistingPackage adds a file to an existing package. If the package does not exist, ErrPackageNotExist is returned
 func AddFileToExistingPackage(ctx context.Context, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
-	if err := CheckSizeQuotaExceeded(ctx, pfci.Creator, pvi.Owner, pvi.PackageType, pfci.Data.Size()); err != nil {
-		return nil, err
-	}
 	return addFileToPackageWrapper(ctx, pfci, func(ctx context.Context) (*packages_model.PackageFile, error) {
 		pv, err := packages_model.GetVersionByNameAndVersion(ctx, pvi.Owner.ID, pvi.PackageType, pvi.Name, pvi.Version)
 		if err != nil {
@@ -215,7 +208,6 @@ func AddFileToPackageVersionInternal(ctx context.Context, pv *packages_model.Pac
 	})
 }
 
-// addFileToPackageWrapper stores the file's content, then runs fn in a transaction
 func addFileToPackageWrapper(ctx context.Context, pfci *PackageFileCreationInfo, fn func(ctx context.Context) (*packages_model.PackageFile, error)) (pf *packages_model.PackageFile, _ error) {
 	err := WithStoredBlob(ctx, NewPackageBlob(pfci.Data), pfci.Data, func(ctx context.Context) error {
 		return db.WithTx(ctx, func(ctx context.Context) (err error) {
@@ -239,19 +231,9 @@ func NewPackageBlob(hsr packages_module.HashedSizeReader) *packages_model.Packag
 	}
 }
 
-// WithStoredBlob stores data in the content store under its SHA-256, unless an object
-// of the same size is there already, and then runs fn, which must reference the blob in
-// the database (GetOrInsertBlob) inside its own transaction. If fn fails, an object this
-// call stored is removed again, unless a blob in the database refers to it.
-//
-// The content is stored before any transaction starts, so callers must not call this
-// inside one: storing a large file can take minutes on slow storage (an S3 server far
-// away, or on spinning disks), and a transaction held open meanwhile blocks other writers.
-// On SQLite that is every writer, so every write on the instance fails or waits
-// ("database is locked") until the upload completes.
-//
-// A global lock per blob hash keeps a concurrent upload of the same content from removing
-// the object while fn references it.
+// WithStoredBlob stores the blob's content, then runs fn, which records the blob in its own
+// transaction. Storing can take minutes, so it must not happen inside a transaction: on
+// SQLite that would block every other write until the upload completes.
 func WithStoredBlob(ctx context.Context, blob *packages_model.PackageBlob, data packages_module.HashedSizeReader, fn func(ctx context.Context) error) error {
 	if blob.Size != data.Size() {
 		return fmt.Errorf("size mismatch: blob size %d, data size %d", blob.Size, data.Size())
@@ -259,10 +241,6 @@ func WithStoredBlob(ctx context.Context, blob *packages_model.PackageBlob, data 
 	return globallock.LockAndDo(ctx, "package-blob:"+blob.HashSHA256, func(ctx context.Context) error {
 		contentStore := packages_module.NewContentStore()
 		storeKey := packages_module.BlobHash256Key(blob.HashSHA256)
-
-		// An object can exist without a blob in the database (an earlier upload stored it
-		// and then failed), or a blob without its object (lost from storage): store it
-		// whenever the object of the expected size isn't there.
 		objSize, err := contentStore.OptionalSize(storeKey)
 		if err != nil {
 			return fmt.Errorf("unable to check object size in content store: %w", err)
@@ -275,30 +253,17 @@ func WithStoredBlob(ctx context.Context, blob *packages_model.PackageBlob, data 
 			stored = true
 		}
 
-		if err := fn(ctx); err != nil {
-			if stored {
-				removeUnreferencedBlobContent(ctx, contentStore, blob.HashSHA256)
+		err = fn(ctx)
+		if err != nil && stored {
+			// remove what this upload stored, unless a blob in the database refers to it
+			if referenced, errExist := packages_model.ExistPackageBlobWithSHA(ctx, blob.HashSHA256); errExist == nil && !referenced {
+				if errDelete := contentStore.Delete(storeKey); errDelete != nil {
+					log.Error("Error deleting package blob from content store: %v", errDelete)
+				}
 			}
-			return err
 		}
-		return nil
+		return err
 	})
-}
-
-// removeUnreferencedBlobContent removes an object from the content store unless a blob in
-// the database refers to it
-func removeUnreferencedBlobContent(ctx context.Context, contentStore *packages_module.ContentStore, hashSHA256 string) {
-	referenced, err := packages_model.ExistPackageBlobWithSHA(ctx, hashSHA256)
-	if err != nil {
-		log.Error("Error checking for package blob %s: %v", hashSHA256, err)
-		return
-	}
-	if referenced {
-		return
-	}
-	if err := contentStore.Delete(packages_module.BlobHash256Key(hashSHA256)); err != nil {
-		log.Error("Error deleting package blob from content store: %v", err)
-	}
 }
 
 func addFileToPackageVersion(ctx context.Context, pv *packages_model.PackageVersion, pvi *PackageInfo, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
@@ -309,8 +274,6 @@ func addFileToPackageVersion(ctx context.Context, pv *packages_model.PackageVers
 	return addFileToPackageVersionUnchecked(ctx, pv, pfci)
 }
 
-// addFileToPackageVersionUnchecked adds the file to the version in the database; its
-// content must be in the content store already (WithStoredBlob)
 func addFileToPackageVersionUnchecked(ctx context.Context, pv *packages_model.PackageVersion, pfci *PackageFileCreationInfo) (*packages_model.PackageFile, error) {
 	log.Trace("Adding package file: %v, %s", pv.ID, pfci.Filename)
 
