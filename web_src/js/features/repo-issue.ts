@@ -457,50 +457,42 @@ async function initSingleCommentEditor(commentForm: HTMLFormElement) {
   syncUiState();
 }
 
-function initIssueTemplateCommentEditors(commentForm: HTMLFormElement) {
+export async function initRepoIssueTemplateFieldEditor(elCombo: HTMLElement) {
   // pages:
   // * new issue with issue template
-  const comboFields = commentForm.querySelectorAll<HTMLElement>('.combo-editor-dropzone');
+  const commentForm = elCombo.closest('form')!;
+  const fieldTextarea = elCombo.querySelector<HTMLTextAreaElement>('.form-field-real')!;
+  const dropzoneContainer = elCombo.querySelector<HTMLElement>('.form-field-dropzone')!;
+  const markdownEditor = elCombo.querySelector<HTMLElement>('.combo-markdown-editor')!;
 
-  const initCombo = async (elCombo: HTMLElement) => {
-    const fieldTextarea = elCombo.querySelector<HTMLTextAreaElement>('.form-field-real')!;
-    const dropzoneContainer = elCombo.querySelector<HTMLElement>('.form-field-dropzone')!;
-    const markdownEditor = elCombo.querySelector<HTMLElement>('.combo-markdown-editor')!;
+  const editor = await initComboMarkdownEditor(markdownEditor);
+  editor.container.addEventListener(ComboMarkdownEditor.EventEditorContentChanged, () => fieldTextarea.value = editor.value());
 
-    const editor = await initComboMarkdownEditor(markdownEditor);
-    editor.container.addEventListener(ComboMarkdownEditor.EventEditorContentChanged, () => fieldTextarea.value = editor.value());
-
-    fieldTextarea.addEventListener('focus', async () => {
-      // deactivate all markdown editors
-      showElem(commentForm.querySelectorAll('.combo-editor-dropzone .form-field-real'));
-      hideElem(commentForm.querySelectorAll('.combo-editor-dropzone .combo-markdown-editor'));
-      queryElems(commentForm, '.combo-editor-dropzone .form-field-dropzone', (dropzoneContainer) => {
-        // if "form-field-dropzone" exists, then "dropzone" must also exist
-        const dropzone = dropzoneContainer.querySelector<HTMLElement>('.dropzone')!.dropzone;
-        const hasUploadedFiles = dropzone.files.length !== 0;
-        toggleElem(dropzoneContainer, hasUploadedFiles);
-      });
-
-      // activate this markdown editor
-      hideElem(fieldTextarea);
-      showElem(markdownEditor);
-      showElem(dropzoneContainer);
-
-      await editor.switchToUserPreference();
-      editor.focus();
+  fieldTextarea.addEventListener('focus', async () => {
+    // deactivate all markdown editors
+    showElem(commentForm.querySelectorAll('.combo-editor-dropzone .form-field-real'));
+    hideElem(commentForm.querySelectorAll('.combo-editor-dropzone .combo-markdown-editor'));
+    queryElems(commentForm, '.combo-editor-dropzone .form-field-dropzone', (dropzoneContainer) => {
+      // if "form-field-dropzone" exists, then "dropzone" must also exist
+      const dropzone = dropzoneContainer.querySelector<HTMLElement>('.dropzone')!.dropzone;
+      const hasUploadedFiles = dropzone.files.length !== 0;
+      toggleElem(dropzoneContainer, hasUploadedFiles);
     });
-  };
 
-  for (const el of comboFields) {
-    initCombo(el);
-  }
+    // activate this markdown editor
+    hideElem(fieldTextarea);
+    showElem(markdownEditor);
+    showElem(dropzoneContainer);
+
+    await editor.switchToUserPreference();
+    editor.focus();
+  });
 }
 
 export function initRepoCommentForm(commentForm: HTMLFormElement) {
-  if (commentForm.querySelector('.field.combo-editor-dropzone')) {
-    // at the moment, if a form has multiple combo-markdown-editors, it must be an issue template form
-    initIssueTemplateCommentEditors(commentForm);
-  } else if (commentForm.querySelector('.combo-markdown-editor')) {
+  // an issue template form has no comment editor: each of its textarea fields sets up its own, see initRepoIssueTemplateFieldEditor
+  if (commentForm.querySelector('.field.combo-editor-dropzone')) return;
+  if (commentForm.querySelector('.combo-markdown-editor')) {
     // it's quite unclear about the "comment form" elements, sometimes it's for issue comment, sometimes it's for file editor/uploader message
     initSingleCommentEditor(commentForm);
   }

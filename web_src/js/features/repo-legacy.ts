@@ -1,6 +1,6 @@
 import {registerGlobalInitFunc} from '../modules/observer.ts';
 import {
-  initRepoCommentForm,
+  initRepoCommentForm, initRepoIssueTemplateFieldEditor,
   initRepoIssueCodeCommentCancel, initRepoIssueCommentDelete,
   initRepoIssueCommentTargetHashReset, initRepoIssueReferenceIssue,
   initRepoIssueTitleEdit, initRepoIssueWipNewTitle, initRepoIssueWipToggle,
@@ -42,6 +42,7 @@ export function initRepository() {
   registerGlobalInitFunc('initRepoCitationPanel', initRepoCitationPanel);
   registerGlobalInitFunc('initRepoNew', initRepoNew);
   registerGlobalInitFunc('initRepoCommentForm', initRepoCommentForm);
+  registerGlobalInitFunc('initRepoIssueTemplateFieldEditor', initRepoIssueTemplateFieldEditor);
 
   // TODO: need to refactor more legacy if-querySelector-based "init" code to "data-global-xxx" framework in the future.
   const pageContent = document.querySelector('.page-content.repository');
