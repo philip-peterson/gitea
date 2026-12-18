@@ -496,10 +496,7 @@ function initIssueTemplateCommentEditors(commentForm: HTMLFormElement) {
   }
 }
 
-export function initRepoCommentForm() {
-  const commentForm = document.querySelector<HTMLFormElement>('.comment.form');
-  if (!commentForm) return;
-
+export function initRepoCommentForm(commentForm: HTMLFormElement) {
   if (commentForm.querySelector('.field.combo-editor-dropzone')) {
     // at the moment, if a form has multiple combo-markdown-editors, it must be an issue template form
     initIssueTemplateCommentEditors(commentForm);
