@@ -1,6 +1,6 @@
 {{$root := ctx.RootData -}}
 {{$useMarkdownEditor := not .item.Attributes.render -}}
-<div class="field {{if not .item.VisibleOnForm}}tw-hidden{{end}} {{if $useMarkdownEditor}}combo-editor-dropzone{{end}}">
+<div class="field {{if not .item.VisibleOnForm}}tw-hidden{{end}} {{if $useMarkdownEditor}}combo-editor-dropzone{{end}}" {{if $useMarkdownEditor}}data-global-init="initRepoIssueTemplateFieldEditor"{{end}}>
 	{{template "repo/issue/fields/header" .}}
 
 	{{/* the real form element to provide the value */}}
