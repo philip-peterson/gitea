@@ -41,6 +41,7 @@ export function initRepository() {
   registerGlobalInitFunc('initRepoPullMergeBox', initRepoPullMergeBox);
   registerGlobalInitFunc('initRepoCitationPanel', initRepoCitationPanel);
   registerGlobalInitFunc('initRepoNew', initRepoNew);
+  registerGlobalInitFunc('initRepoCommentForm', initRepoCommentForm);
 
   // TODO: need to refactor more legacy if-querySelector-based "init" code to "data-global-xxx" framework in the future.
   const pageContent = document.querySelector('.page-content.repository');
@@ -48,7 +49,6 @@ export function initRepository() {
 
   initRepoBranchTagSelector();
   initRepoIssueSidebar();
-  initRepoCommentForm();
 
   initRepoMilestone();
 
