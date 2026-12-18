@@ -1,9 +1,7 @@
-export function initRepoMilestone() {
-  const page = document.querySelector('.repository.new.milestone');
-  if (!page) return;
+import {registerGlobalEventFunc} from '../modules/observer.ts';
 
-  const deadline = page.querySelector<HTMLInputElement>('form input[name=deadline]')!;
-  document.querySelector('#milestone-clear-deadline')!.addEventListener('click', () => {
-    deadline.value = '';
+export function initRepoMilestone() {
+  registerGlobalEventFunc('click', 'onMilestoneClearDeadlineClick', (btn: HTMLElement) => {
+    btn.closest('form')!.querySelector<HTMLInputElement>('input[name=deadline]')!.value = '';
   });
 }
